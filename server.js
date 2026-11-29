@@ -1,3 +1,4 @@
+
 require("dotenv").config();
 
 const express = require("express");
@@ -22,9 +23,11 @@ const upload = multer({
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 
+// Modèle texte corrigé
 const TEXT_MODEL =
-  process.env.GROQ_TEXT_MODEL || "llama-3.3-70b-versatile";
+  process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b";
 
+// Modèle d'analyse d'image
 const VISION_MODEL =
   process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
 
@@ -100,7 +103,9 @@ app.get("/", (req, res) => {
     name: "Sterling Box IA",
     status: "online",
     provider: "Groq",
-    groqConfigured: Boolean(getApiKey())
+    groqConfigured: Boolean(getApiKey()),
+    textModel: TEXT_MODEL,
+    visionModel: VISION_MODEL
   });
 });
 
@@ -247,3 +252,4 @@ app.listen(PORT, () => {
   console.log(`Modèle vision : ${VISION_MODEL}`);
   console.log(`Clé Groq configurée : ${Boolean(getApiKey())}`);
 });
+  
