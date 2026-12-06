@@ -12,52 +12,68 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || "gemini-2.5-flash";
-const VISION_MODEL = process.env.GEMINI_VISION_MODEL || "gemini-2.5-flash";
+const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || "gemini-3.5-flash-lite";
+const VISION_MODEL = process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
 
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 5
+  },
   fileFilter: (_req, file, cb) => {
     const allowed = ["image/jpeg", "image/png", "image/webp"];
-    if (allowed.includes(file.mimetype)) return cb(null, true);
+
+    if (allowed.includes(file.mimetype)) {
+      return cb(null, true);
+    }
+
     cb(new Error("Format image non accepté. Utilise JPG, PNG ou WebP."));
   }
 });
 
 const BASE_SYSTEM = `Tu es Sterling Box IA, un assistant utile, précis et pédagogique.
 Réponds dans la langue utilisée par l'utilisateur.
-Tiens compte uniquement des messages et images transmis dans la requête actuelle.
-Ne prétends jamais voir une image qui n'a pas été jointe.
-Si une information est illisible ou incertaine, dis-le clairement au lieu de l'inventer.
+Tiens compte de l'historique textuel fourni dans la requête.
+N'invente jamais une information et signale clairement les incertitudes.
 Pour les exercices scolaires, explique les étapes clairement et vérifie les calculs.
 Reste adapté à un public adolescent.`;
 
 const VISION_SYSTEM = `Tu es le module de vision de Sterling Box IA.
-Analyse attentivement toutes les images jointes à la requête actuelle.
+
+Tu dois analyser toutes les images réellement jointes à la requête.
+Certaines images peuvent provenir du message actuel et d'autres de messages précédents de la même conversation.
+
+Si l'utilisateur fait référence à une ancienne photo, utilise les images de contexte qui ont été explicitement jointes à cette requête.
+Ne prétends jamais voir une image qui n'est pas jointe.
+Ne suppose jamais qu'une image d'une autre conversation est disponible.
+
 Décris ce qui est réellement visible et distingue les faits des suppositions.
+Pour reconnaître un personnage, examine les indices visuels disponibles. Si tu ne peux pas déterminer son identité avec suffisamment de certitude, explique pourquoi et propose les possibilités sans présenter une supposition comme un fait.
 Pour une photo de devoir, commence par lire fidèlement l'énoncé. Si une partie est floue, signale-la et ne la devine pas.
 Résous ensuite l'exercice étape par étape si l'utilisateur le demande, en montrant les calculs et en vérifiant le résultat.
-N'utilise jamais des images d'anciens messages qui ne sont pas jointes à cette requête.
+
+Reste adapté à un public adolescent.
 ${BASE_SYSTEM}`;
 
 function cleanHistory(messages) {
   if (!Array.isArray(messages)) return [];
+
   const cleaned = [];
 
   for (const item of messages.slice(-30)) {
     if (!item || typeof item.content !== "string") continue;
 
+    const content = item.content.trim();
+    if (!content) continue;
+
     const role =
       item.role === "assistant" || item.role === "model"
         ? "model"
         : "user";
-
-    const content = item.content.trim();
-    if (!content) continue;
 
     const previous = cleaned[cleaned.length - 1];
 
@@ -109,6 +125,7 @@ async function callGemini({ model, contents, systemInstruction }) {
   if (!response.ok) {
     const message =
       data?.error?.message || `Erreur Gemini (${response.status})`;
+
     const error = new Error(message);
     error.status = response.status;
     throw error;
@@ -207,7 +224,11 @@ app.post(
 
       const parts = [
         {
-          text: `${VISION_SYSTEM}\n\n${extraSystem}\n\nDemande de l'utilisateur : ${prompt}`
+          text:
+            `Demande et contexte de l'utilisateur :\n${prompt}\n\n` +
+            `Il peut y avoir plusieurs images. Examine chacune d'elles. ` +
+            `Certaines peuvent être des photos précédentes de cette même conversation.\n\n` +
+            `${extraSystem}`
         }
       ];
 
@@ -266,5 +287,7 @@ app.use((error, _req, res, _next) => {
 app.listen(PORT, () => {
   console.log(`Sterling Box IA démarré sur le port ${PORT}`);
   console.log(`Gemini configuré : ${Boolean(GEMINI_API_KEY)}`);
+  console.log(`Modèle texte : ${TEXT_MODEL}`);
+  console.log(`Modèle vision : ${VISION_MODEL}`);
 });
   
