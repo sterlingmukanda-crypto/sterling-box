@@ -1,3 +1,7 @@
+
+// Sterling Box IA — serveur Gemini
+// Node.js 18+ recommandé
+
 require("dotenv").config();
 
 const express = require("express");
@@ -5,505 +9,262 @@ const cors = require("cors");
 const multer = require("multer");
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.PORT || 3000;
 
-const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
-const TEXT_MODEL =
-  process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b";
-const VISION_MODEL =
-  process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
-
-const GROQ_URL =
-  "https://api.groq.com/openai/v1/chat/completions";
-
-const MAX_IMAGES = 5;
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
-
-const ALLOWED_IMAGE_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp"
-];
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || "gemini-2.5-flash";
+const VISION_MODEL = process.env.GEMINI_VISION_MODEL || "gemini-2.5-flash";
 
 app.use(cors());
-app.use(express.json({ limit: "30mb" }));
+app.use(express.json({ limit: "15mb" }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: {
-    fileSize: MAX_FILE_SIZE,
-    files: MAX_IMAGES,
-    fields: 10,
-    fieldSize: 12000
+  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
+  fileFilter: (_req, file, cb) => {
+    const allowed = ["image/jpeg", "image/png", "image/webp"];
+    if (allowed.includes(file.mimetype)) return cb(null, true);
+    cb(new Error("Format image non accepté. Utilise JPG, PNG ou WebP."));
   }
 });
 
-function publicStatus() {
-  return {
-    ok: true,
-    name: "Sterling Box IA",
-    status: "online",
-    provider: "Groq",
-    groqConfigured: Boolean(GROQ_API_KEY),
-    textModel: TEXT_MODEL,
-    visionModel: VISION_MODEL,
-    maxImagesPerRequest: MAX_IMAGES
-  };
-}
+const BASE_SYSTEM = `Tu es Sterling Box IA, un assistant utile, précis et pédagogique.
+Réponds dans la langue utilisée par l'utilisateur.
+Tiens compte uniquement des messages et images transmis dans la requête actuelle.
+Ne prétends jamais voir une image qui n'a pas été jointe.
+Si une information est illisible ou incertaine, dis-le clairement au lieu de l'inventer.
+Pour les exercices scolaires, explique les étapes clairement et vérifie les calculs.
+Reste adapté à un public adolescent.`;
 
-app.get("/", (_req, res) => {
-  res.json(publicStatus());
-});
+const VISION_SYSTEM = `Tu es le module de vision de Sterling Box IA.
+Analyse attentivement toutes les images jointes à la requête actuelle.
+Décris ce qui est réellement visible et distingue les faits des suppositions.
+Pour une photo de devoir, commence par lire fidèlement l'énoncé. Si une partie est floue, signale-la et ne la devine pas.
+Résous ensuite l'exercice étape par étape si l'utilisateur le demande, en montrant les calculs et en vérifiant le résultat.
+N'utilise jamais des images d'anciens messages qui ne sont pas jointes à cette requête.
+${BASE_SYSTEM}`;
 
-app.get("/health", (_req, res) => {
-  res.json({
-    status: "ok",
-    groqConfigured: Boolean(GROQ_API_KEY)
-  });
-});
+function cleanHistory(messages) {
+  if (!Array.isArray(messages)) return [];
+  const cleaned = [];
 
-function isValidImageDataUrl(value) {
-  return (
-    typeof value === "string" &&
-    /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\r\n]+$/i.test(
-      value
-    )
-  );
-}
+  for (const item of messages.slice(-30)) {
+    if (!item || typeof item.content !== "string") continue;
 
-function normalizeMessages(body) {
-  let source = [];
+    const role =
+      item.role === "assistant" || item.role === "model"
+        ? "model"
+        : "user";
 
-  if (Array.isArray(body.messages)) {
-    source = body.messages;
-  } else {
-    if (Array.isArray(body.history)) {
-      source = body.history;
-    }
+    const content = item.content.trim();
+    if (!content) continue;
 
-    if (
-      typeof body.message === "string" &&
-      body.message.trim()
-    ) {
-      const lastUser = [...source]
-        .reverse()
-        .find(item => item?.role === "user");
+    const previous = cleaned[cleaned.length - 1];
 
-      const lastContent =
-        typeof lastUser?.content === "string"
-          ? lastUser.content
-          : null;
-
-      if (lastContent !== body.message) {
-        source = source.concat([
-          {
-            role: "user",
-            content: body.message
-          }
-        ]);
-      }
-    }
-  }
-
-  const messages = [];
-  let containsImage = false;
-
-  for (const item of source) {
-    if (
-      !item ||
-      !["system", "user", "assistant"].includes(item.role)
-    ) {
-      continue;
-    }
-
-    if (typeof item.content === "string") {
-      messages.push({
-        role: item.role,
-        content: item.content.slice(0, 30000)
+    if (previous && previous.role === role) {
+      previous.parts[0].text += "\n\n" + content;
+    } else {
+      cleaned.push({
+        role,
+        parts: [{ text: content }]
       });
-
-      continue;
-    }
-
-    if (Array.isArray(item.content)) {
-      const parts = [];
-
-      for (const part of item.content) {
-        if (
-          part?.type === "text" &&
-          typeof part.text === "string"
-        ) {
-          parts.push({
-            type: "text",
-            text: part.text.slice(0, 20000)
-          });
-        } else if (part?.type === "image_url") {
-          const url = part.image_url?.url;
-
-          if (!isValidImageDataUrl(url)) {
-            throw new Error(
-              "Une image de l'historique a un format non pris en charge."
-            );
-          }
-
-          parts.push({
-            type: "image_url",
-            image_url: { url }
-          });
-
-          containsImage = true;
-        }
-      }
-
-      if (parts.length > 0) {
-        messages.push({
-          role: item.role,
-          content: parts
-        });
-      }
     }
   }
 
-  if (
-    typeof body.system === "string" &&
-    body.system.trim()
-  ) {
-    messages.unshift({
-      role: "system",
-      content: body.system.slice(0, 12000)
-    });
-  }
-
-  if (!messages.some(message => message.role === "user")) {
-    throw new Error(
-      "Aucun message utilisateur n'a été fourni."
-    );
-  }
-
-  return {
-    messages,
-    containsImage
-  };
+  return cleaned;
 }
 
-async function callGroq(
-  messages,
-  model,
-  temperature = 0.4
-) {
-  if (!GROQ_API_KEY) {
+async function callGemini({ model, contents, systemInstruction }) {
+  if (!GEMINI_API_KEY) {
     const error = new Error(
-      "La clé GROQ_API_KEY n'est pas configurée sur le serveur."
+      "Clé GEMINI_API_KEY manquante dans les variables d'environnement."
     );
-
     error.status = 503;
     throw error;
   }
 
-  const response = await fetch(GROQ_URL, {
+  const endpoint =
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+  const response = await fetch(endpoint, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${GROQ_API_KEY}`,
-      "Content-Type": "application/json"
+      "Content-Type": "application/json",
+      "x-goog-api-key": GEMINI_API_KEY
     },
     body: JSON.stringify({
-      model,
-      messages,
-      temperature,
-      max_tokens: 4096
+      systemInstruction: {
+        parts: [{ text: systemInstruction }]
+      },
+      contents,
+      generationConfig: {
+        temperature: 0.35,
+        maxOutputTokens: 4096
+      }
     })
   });
 
-  const raw = await response.text();
-
-  let data;
-
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    data = {
-      error: {
-        message: raw || "Réponse Groq illisible."
-      }
-    };
-  }
+  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     const message =
-      data?.error?.message ||
-      `Erreur Groq HTTP ${response.status}`;
-
+      data?.error?.message || `Erreur Gemini (${response.status})`;
     const error = new Error(message);
-    error.status =
-      response.status >= 400 && response.status < 600
-        ? response.status
-        : 502;
-
+    error.status = response.status;
     throw error;
   }
 
-  const output =
-    data?.choices?.[0]?.message?.content;
+  const answer = (data?.candidates?.[0]?.content?.parts || [])
+    .map(part => part.text || "")
+    .join("")
+    .trim();
 
-  if (
-    typeof output !== "string" ||
-    !output.trim()
-  ) {
-    throw new Error(
-      "Groq n'a renvoyé aucun texte exploitable."
-    );
+  if (!answer) {
+    throw new Error("Gemini n'a pas renvoyé de réponse.");
   }
 
-  return output.trim();
+  return answer;
 }
 
-/* =========================
-   DISCUSSION TEXTE
-========================= */
+// Vérifier que le serveur fonctionne
+app.get("/", (_req, res) => {
+  res.json({
+    name: "Sterling Box IA",
+    status: "online",
+    provider: "Google Gemini",
+    textModel: TEXT_MODEL,
+    visionModel: VISION_MODEL,
+    geminiConfigured: Boolean(GEMINI_API_KEY)
+  });
+});
 
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    geminiConfigured: Boolean(GEMINI_API_KEY)
+  });
+});
+
+// Conversation texte : POST /chat
 app.post("/chat", async (req, res) => {
   try {
-    const {
-      messages,
-      containsImage
-    } = normalizeMessages(req.body || {});
+    const messages = cleanHistory(req.body?.messages);
+    const system =
+      typeof req.body?.system === "string" ? req.body.system : "";
 
-    const model = containsImage
-      ? VISION_MODEL
-      : TEXT_MODEL;
+    if (!messages.length) {
+      return res.status(400).json({
+        error: "Aucun message valide n'a été envoyé."
+      });
+    }
 
-    const output = await callGroq(
-      messages,
-      model,
-      containsImage ? 0.2 : 0.45
-    );
-
-    res.json({
-      ok: true,
-      output,
-      model
+    const answer = await callGemini({
+      model: TEXT_MODEL,
+      contents: messages,
+      systemInstruction: `${BASE_SYSTEM}\n\n${system}`.trim()
     });
 
+    res.json({
+      reply: answer,
+      response: answer
+    });
   } catch (error) {
-    console.error("Erreur /chat :", error);
+    console.error("Erreur /chat:", error);
 
     res.status(error.status || 500).json({
-      ok: false,
-      error:
-        error.message ||
-        "Erreur interne du serveur."
+      error: error.message || "Erreur serveur."
     });
   }
 });
 
-/* =========================
-   ANALYSE D'UNE OU PLUSIEURS PHOTOS
-========================= */
-
+// Analyse d'images : POST /understand-image
 app.post(
   "/understand-image",
   upload.fields([
-    { name: "image", maxCount: MAX_IMAGES },
-    { name: "images", maxCount: MAX_IMAGES }
+    { name: "images", maxCount: 5 },
+    { name: "image", maxCount: 1 }
   ]),
   async (req, res) => {
     try {
       const files = [
-        ...(req.files?.image || []),
-        ...(req.files?.images || [])
+        ...(req.files?.images || []),
+        ...(req.files?.image || [])
+      ].slice(0, 5);
+
+      if (!files.length) {
+        return res.status(400).json({
+          error: "Aucune image n'a été jointe."
+        });
+      }
+
+      const prompt =
+        typeof req.body?.prompt === "string" && req.body.prompt.trim()
+          ? req.body.prompt.trim()
+          : "Analyse les images jointes et explique ce qui est visible.";
+
+      const extraSystem =
+        typeof req.body?.system === "string" ? req.body.system : "";
+
+      const parts = [
+        {
+          text: `${VISION_SYSTEM}\n\n${extraSystem}\n\nDemande de l'utilisateur : ${prompt}`
+        }
       ];
-
-      if (files.length === 0) {
-        return res.status(400).json({
-          ok: false,
-          error: "Aucune image reçue."
-        });
-      }
-
-      if (files.length > MAX_IMAGES) {
-        return res.status(400).json({
-          ok: false,
-          error: `Tu peux envoyer au maximum ${MAX_IMAGES} images par demande.`
-        });
-      }
-
-      if (!GROQ_API_KEY) {
-        return res.status(503).json({
-          ok: false,
-          error:
-            "La clé GROQ_API_KEY n'est pas configurée."
-        });
-      }
 
       for (const file of files) {
-        if (!ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
-          return res.status(415).json({
-            ok: false,
-            error:
-              "Format image non pris en charge. Utilise JPG, PNG ou WebP."
-          });
-        }
-      }
-
-      const question = String(
-        req.body?.question ||
-        req.body?.prompt ||
-        "Analyse les images jointes avec précision."
-      ).slice(0, 4000);
-
-      const system = String(
-        req.body?.system ||
-        "Tu es Sterling IA, un assistant pédagogique précis et méthodique."
-      ).slice(0, 12000);
-
-      const imageInstructions = `
-RÈGLES D'ANALYSE DES IMAGES :
-
-- Examine chaque image séparément avant de les relier entre elles.
-- Respecte l'ordre dans lequel les images ont été envoyées.
-- Ne mélange pas les éléments provenant de photos différentes.
-- Ne suppose pas qu'une image contient les mêmes informations qu'une autre.
-- Base-toi uniquement sur les éléments réellement visibles.
-- Pour un personnage, un objet ou une scène, décris les caractéristiques visibles sans inventer son identité.
-- Pour un texte photographié, retranscris les mots et symboles lisibles aussi fidèlement que possible.
-- Si une partie est floue, coupée ou ambiguë, signale précisément cette incertitude.
-- Ne complète jamais un énoncé illisible en inventant des données.
-
-RÈGLES POUR LES EXERCICES DE MATHÉMATIQUES :
-
-- Commence par retranscrire l'énoncé et les données visibles.
-- Vérifie les nombres, signes, unités, exposants et symboles avant de calculer.
-- Si une donnée est illisible, demande une photo plus nette au lieu de la deviner.
-- Explique la méthode étape par étape.
-- Présente les formules utilisées et les étapes intermédiaires.
-- Vérifie les opérations et le résultat final.
-- Lorsque c'est possible, effectue une vérification indépendante du résultat.
-- Distingue clairement les données de l'énoncé, les calculs et la réponse.
-- Ne prétends pas avoir vérifié un calcul si tu ne l'as pas réellement refait.
-- Adapte les explications au niveau scolaire indiqué par l'utilisateur.
-
-RÈGLES DE RÉPONSE :
-
-- Réponds en français, sauf demande contraire.
-- Sois clair, structuré et pédagogique.
-- Ne donne pas une réponse certaine lorsque l'image ne permet pas de l'établir.
-`;
-
-      const content = [
-        {
-          type: "text",
-          text:
-            `${question}\n\n` +
-            `Il y a ${files.length} image(s) jointe(s). ` +
-            `Analyse-les dans leur ordre d'envoi.\n\n` +
-            imageInstructions
-        }
-      ];
-
-      for (let index = 0; index < files.length; index++) {
-        const file = files[index];
-        const base64 = file.buffer.toString("base64");
-        const dataUrl = `data:${file.mimetype};base64,${base64}`;
-
-        content.push({
-          type: "text",
-          text: `Image ${index + 1} sur ${files.length} :`
-        });
-
-        content.push({
-          type: "image_url",
-          image_url: {
-            url: dataUrl
+        parts.push({
+          inlineData: {
+            mimeType: file.mimetype,
+            data: file.buffer.toString("base64")
           }
         });
       }
 
-      const messages = [
-        {
-          role: "system",
-          content: `${system}\n\n${imageInstructions}`
-        },
-        {
-          role: "user",
-          content
-        }
-      ];
-
-      const output = await callGroq(
-        messages,
-        VISION_MODEL,
-        0.1
-      );
-
-      res.json({
-        ok: true,
-        output,
+      const answer = await callGemini({
         model: VISION_MODEL,
-        imageCount: files.length
+        contents: [
+          {
+            role: "user",
+            parts
+          }
+        ],
+        systemInstruction: VISION_SYSTEM
       });
 
+      res.json({
+        reply: answer,
+        response: answer
+      });
     } catch (error) {
-      console.error(
-        "Erreur /understand-image :",
-        error
-      );
+      console.error("Erreur /understand-image:", error);
 
       res.status(error.status || 500).json({
-        ok: false,
-        error:
-          error.message ||
-          "L'analyse des images a échoué."
+        error: error.message || "Erreur d'analyse d'image."
       });
     }
   }
 );
 
-/* =========================
-   GESTION DES ERREURS
-========================= */
-
+// Gestion des erreurs de fichiers
 app.use((error, _req, res, _next) => {
-  console.error("Erreur serveur :", error);
-
-  let status = error.status || 500;
-  let message =
-    error.message || "Erreur interne du serveur.";
-
-  if (error instanceof multer.MulterError) {
-    status = 400;
-
-    if (error.code === "LIMIT_FILE_SIZE") {
-      message =
-        "Une image dépasse la limite de 10 Mo.";
-    } else if (error.code === "LIMIT_FILE_COUNT") {
-      message =
-        `Tu peux envoyer au maximum ${MAX_IMAGES} images à la fois.`;
-    } else {
-      message =
-        "Le téléchargement des images a échoué.";
-    }
+  if (
+    error instanceof multer.MulterError ||
+    error.message?.includes("Format image")
+  ) {
+    return res.status(400).json({
+      error: error.message
+    });
   }
 
-  res.status(status).json({
-    ok: false,
-    error: message
+  console.error("Erreur serveur:", error);
+
+  res.status(500).json({
+    error: "Une erreur serveur est survenue."
   });
 });
 
-/* =========================
-   DÉMARRAGE
-========================= */
-
 app.listen(PORT, () => {
-  console.log(
-    `Sterling Box IA en ligne sur le port ${PORT}`
-  );
-
-  console.log(
-    `Groq configuré : ${Boolean(GROQ_API_KEY)}`
-  );
-
-  console.log(`Modèle texte : ${TEXT_MODEL}`);
-  console.log(`Modèle vision : ${VISION_MODEL}`);
-  console.log(`Maximum d'images : ${MAX_IMAGES}`);
+  console.log(`Sterling Box IA démarré sur le port ${PORT}`);
+  console.log(`Gemini configuré : ${Boolean(GEMINI_API_KEY)}`);
 });
+  
