@@ -1,6 +1,9 @@
 
-// Sterling Box IA — Gemini + recherche Google
-// Node.js 18+ recommandé
+// =============================================
+// STERLING BOX IA — GEMINI + GOOGLE SEARCH
+// + STERLING SCANNER
+// Node.js 18+
+// =============================================
 
 require("dotenv").config();
 
@@ -25,9 +28,9 @@ const SEARCH_MODEL =
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
 
-// =====================================
+// =============================================
 // CONFIGURATION DES IMAGES
-// =====================================
+// =============================================
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -54,9 +57,9 @@ const upload = multer({
   }
 });
 
-// =====================================
+// =============================================
 // INSTRUCTIONS PRINCIPALES
-// =====================================
+// =============================================
 
 const BASE_SYSTEM = `
 Tu es Sterling Box IA, un assistant utile, précis et pédagogique.
@@ -91,6 +94,10 @@ et vérifie les calculs.
 Reste adapté à un public adolescent.
 `;
 
+// =============================================
+// INSTRUCTIONS DU MODULE DE VISION
+// =============================================
+
 const VISION_SYSTEM = `
 Tu es le module de vision de Sterling Box IA.
 
@@ -108,9 +115,12 @@ Ne suppose jamais qu'une image d'une autre conversation est disponible.
 Décris ce qui est réellement visible et distingue les faits
 des suppositions.
 
-Pour reconnaître un personnage, examine les indices visuels.
+Pour reconnaître un personnage fictif, examine les indices visuels.
 Si tu ne peux pas déterminer son identité avec suffisamment
 de certitude, explique pourquoi.
+
+Ne tente pas d'identifier une personne réelle uniquement
+à partir de son visage.
 
 Pour une photo de devoir, commence par lire fidèlement l'énoncé.
 Si une partie est floue, signale-la et ne la devine pas.
@@ -123,9 +133,9 @@ Reste adapté à un public adolescent.
 ${BASE_SYSTEM}
 `;
 
-// =====================================
+// =============================================
 // NETTOYAGE DE L'HISTORIQUE
-// =====================================
+// =============================================
 
 function cleanHistory(messages) {
   if (!Array.isArray(messages)) return [];
@@ -158,9 +168,9 @@ function cleanHistory(messages) {
   return cleaned;
 }
 
-// =====================================
+// =============================================
 // EXTRACTION DES SOURCES GOOGLE
-// =====================================
+// =============================================
 
 function extractGroundingData(candidate) {
   const metadata = candidate?.groundingMetadata;
@@ -179,9 +189,8 @@ function extractGroundingData(candidate) {
   for (const chunk of metadata.groundingChunks || []) {
     const web = chunk?.web;
 
-    if (!web?.uri) continue;
+    if (!web?.uri || seen.has(web.uri)) continue;
 
-    if (seen.has(web.uri)) continue;
     seen.add(web.uri);
 
     sources.push({
@@ -198,9 +207,9 @@ function extractGroundingData(candidate) {
   };
 }
 
-// =====================================
+// =============================================
 // APPEL GEMINI
-// =====================================
+// =============================================
 
 async function callGemini({
   model,
@@ -233,7 +242,6 @@ async function callGemini({
     }
   };
 
-  // Recherche Google activée uniquement si demandée.
   if (useGoogleSearch) {
     requestBody.tools = [
       {
@@ -273,9 +281,7 @@ async function callGemini({
     .trim();
 
   if (!answer) {
-    throw new Error(
-      "Gemini n'a pas renvoyé de réponse."
-    );
+    throw new Error("Gemini n'a pas renvoyé de réponse.");
   }
 
   const grounding = useGoogleSearch
@@ -292,9 +298,9 @@ async function callGemini({
   };
 }
 
-// =====================================
+// =============================================
 // PAGE PRINCIPALE
-// =====================================
+// =============================================
 
 app.get("/", (_req, res) => {
   res.json({
@@ -305,26 +311,28 @@ app.get("/", (_req, res) => {
     visionModel: VISION_MODEL,
     searchModel: SEARCH_MODEL,
     googleSearch: true,
+    scanner: true,
     geminiConfigured: Boolean(GEMINI_API_KEY)
   });
 });
 
-// =====================================
+// =============================================
 // ÉTAT DU SERVEUR
-// =====================================
+// =============================================
 
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     geminiConfigured: Boolean(GEMINI_API_KEY),
-    googleSearchEnabled: true
+    googleSearchEnabled: true,
+    scannerEnabled: true
   });
 });
 
-// =====================================
+// =============================================
 // CONVERSATION TEXTE
 // POST /chat
-// =====================================
+// =============================================
 
 app.post("/chat", async (req, res) => {
   try {
@@ -341,8 +349,6 @@ app.post("/chat", async (req, res) => {
       });
     }
 
-    // Recherche activée par défaut.
-    // Pour la désactiver : { "search": false }
     const useGoogleSearch =
       req.body?.search !== false;
 
@@ -368,8 +374,6 @@ app.post("/chat", async (req, res) => {
       sources: result.sources,
       searchQueries: result.searchQueries,
 
-      // À afficher de manière sécurisée dans le frontend
-      // lorsque Google fournit des Search Suggestions.
       searchSuggestionsHtml:
         result.searchSuggestionsHtml
     });
@@ -383,10 +387,10 @@ app.post("/chat", async (req, res) => {
   }
 });
 
-// =====================================
+// =============================================
 // ANALYSE D'IMAGES
 // POST /understand-image
-// =====================================
+// =============================================
 
 app.post(
   "/understand-image",
@@ -449,7 +453,6 @@ app.post(
         ],
 
         systemInstruction: VISION_SYSTEM,
-
         useGoogleSearch: false
       });
 
@@ -459,23 +462,208 @@ app.post(
       });
 
     } catch (error) {
-      console.error(
-        "Erreur /understand-image:",
-        error
-      );
+      console.error("Erreur /understand-image:", error);
 
       res.status(error.status || 500).json({
-        error:
-          error.message ||
-          "Erreur d'analyse d'image."
+        error: error.message || "Erreur d'analyse d'image."
       });
     }
   }
 );
 
-// =====================================
+// =============================================
+// STERLING SCANNER
+// POST /scanner
+// =============================================
+
+app.post(
+  "/scanner",
+
+  upload.single("image"),
+
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Aucune image n'a été envoyée."
+        });
+      }
+
+      const type =
+        req.body?.type === "real"
+          ? "real"
+          : "fictional";
+
+      const question =
+        typeof req.body?.question === "string"
+          ? req.body.question.trim().slice(0, 2000)
+          : "";
+
+      // ÉTAPE 1 : ANALYSE VISUELLE
+
+      const visualPrompt = `
+Tu es le moteur d'analyse visuelle de Sterling Scanner.
+
+Examine minutieusement l'image jointe.
+
+Analyse les éléments visibles :
+
+1. Apparence générale et teint apparent.
+2. Forme et traits visibles du visage.
+3. Coiffure et couleur des cheveux.
+4. Vêtements et accessoires.
+5. Expression du visage et posture.
+6. Décor et arrière-plan.
+7. Style artistique : anime, cartoon, film ou photographie.
+8. Qualité de l'image ou de l'animation.
+9. Indices visuels distinctifs.
+10. Éventuels textes, logos ou noms lisibles.
+
+Type de recherche : ${
+  type === "fictional"
+    ? "Personnage fictif"
+    : "Célébrité réelle"
+}
+
+Question complémentaire :
+${question || "Aucune"}
+
+Décris les observations avec précision.
+Sépare les faits visibles des hypothèses.
+Ne présente pas une ressemblance comme une identification certaine.
+Ne tente pas d'identifier une personne réelle uniquement à partir
+de son visage.
+`;
+
+      const visualResult = await callGemini({
+        model: VISION_MODEL,
+
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: visualPrompt },
+              {
+                inlineData: {
+                  mimeType: req.file.mimetype,
+                  data: req.file.buffer.toString("base64")
+                }
+              }
+            ]
+          }
+        ],
+
+        systemInstruction: VISION_SYSTEM,
+        useGoogleSearch: false
+      });
+
+      // ÉTAPE 2 : RECHERCHE DOCUMENTAIRE
+
+      const researchPrompt = `
+Tu es le moteur documentaire de Sterling Scanner.
+
+Voici l'analyse visuelle :
+${visualResult.answer}
+
+Type demandé :
+${
+  type === "fictional"
+    ? "Personnage fictif"
+    : "Célébrité réelle"
+}
+
+${
+  type === "fictional"
+    ? `
+Recherche les personnages et œuvres correspondant aux indices.
+
+Pour chaque correspondance possible, indique :
+- le nom du personnage ;
+- le nom de l'œuvre ;
+- le film, la série, l'anime ou le jeu concerné ;
+- les autres apparitions documentées ;
+- les indices qui correspondent ;
+- le degré de certitude ;
+- les sources permettant de vérifier.
+
+Ne confonds pas deux personnages qui se ressemblent.
+`
+    : `
+Ne tente pas d'identifier la personne uniquement à partir
+de son visage.
+
+Si des indices documentaires visibles permettent de retrouver
+une œuvre, un événement ou une personnalité déjà nommée,
+recherche des informations publiques vérifiables à son sujet.
+
+Tu peux présenter :
+- une biographie publique ;
+- les œuvres et films documentés ;
+- les rôles officiellement crédités ;
+- les dates et événements publics pertinents ;
+- les sources fiables.
+
+Si aucun nom ou indice documentaire vérifiable n'est disponible,
+explique clairement cette limite.
+`
+}
+
+Question de l'utilisateur :
+${question || "Effectue une recherche documentaire approfondie."}
+
+Règles :
+- N'invente aucun titre, rôle, date ou lien.
+- Privilégie les sources officielles et fiables.
+- Distingue les informations confirmées des hypothèses.
+- Donne les URL des sources lorsqu'elles sont disponibles.
+- Organise les résultats avec des titres et des listes.
+`;
+
+      const researchResult = await callGemini({
+        model: SEARCH_MODEL,
+
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: researchPrompt }
+            ]
+          }
+        ],
+
+        systemInstruction: BASE_SYSTEM,
+        useGoogleSearch: true
+      });
+
+      // RÉSULTAT FINAL
+
+      res.json({
+        ok: true,
+
+        analysis: visualResult.answer,
+
+        research: researchResult.answer,
+
+        sources: researchResult.sources,
+
+        searchQueries: researchResult.searchQueries
+      });
+
+    } catch (error) {
+      console.error("Erreur /scanner:", error);
+
+      res.status(error.status || 500).json({
+        error:
+          error.message ||
+          "Erreur du Sterling Scanner."
+      });
+    }
+  }
+);
+
+// =============================================
 // GESTION DES ERREURS
-// =====================================
+// =============================================
 
 app.use((error, _req, res, _next) => {
   if (
@@ -494,9 +682,9 @@ app.use((error, _req, res, _next) => {
   });
 });
 
-// =====================================
+// =============================================
 // DÉMARRAGE
-// =====================================
+// =============================================
 
 app.listen(PORT, () => {
   console.log(
@@ -510,6 +698,7 @@ app.listen(PORT, () => {
   console.log(`Modèle texte : ${TEXT_MODEL}`);
   console.log(`Modèle vision : ${VISION_MODEL}`);
   console.log(`Modèle recherche : ${SEARCH_MODEL}`);
-  console.log("Recherche Google : activable sur /chat");
+
+  console.log("Recherche Google : activée sur /chat");
+  console.log("Sterling Scanner : route /scanner disponible");
 });
-  
