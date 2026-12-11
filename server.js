@@ -1,7 +1,7 @@
 
 // =============================================
-// STERLING BOX IA — GEMINI + GOOGLE SEARCH
-// + STERLING SCANNER
+// STERLING BOX IA — GEMINI SANS GOOGLE SEARCH
+// + STERLING SCANNER SANS RECHERCHE INTERNET
 // Node.js 18+
 // =============================================
 
@@ -21,9 +21,6 @@ const TEXT_MODEL =
 
 const VISION_MODEL =
   process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
-
-const SEARCH_MODEL =
-  process.env.GEMINI_SEARCH_MODEL || TEXT_MODEL;
 
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
@@ -64,32 +61,32 @@ const upload = multer({
 const BASE_SYSTEM = `
 Tu es Sterling Box IA, un assistant utile, précis et pédagogique.
 
+MISSION PRINCIPALE :
+Tu te concentres prioritairement sur les études,
+l'apprentissage, les devoirs et la compréhension des connaissances.
+
 Réponds dans la langue utilisée par l'utilisateur.
 Tiens compte de l'historique textuel fourni.
 
-Tu disposes d'un outil de recherche Google lorsque celui-ci
-est activé dans la requête.
+FONCTIONNEMENT SANS RECHERCHE INTERNET :
 
-RÈGLES DE RECHERCHE :
+- Tu ne disposes d'aucun outil de recherche Internet.
+- Tu ne dois pas prétendre consulter Google ou Internet.
+- Tu réponds à partir des connaissances disponibles dans ton modèle.
+- Pour les actualités, les prix, les annonces et les informations récentes,
+  précise que tu ne peux pas les vérifier en temps réel.
+- Ne présente jamais une information incertaine comme un fait confirmé.
+- Si tu ne connais pas la réponse, dis-le clairement.
+- Ne fabrique jamais de sources, de liens ou de références.
 
-- Pour les actualités, les sorties de films, les jeux vidéo,
-  les annonces, les dates, les prix et les informations récentes,
-  utilise la recherche Google.
-- Recherche aussi lorsque l'utilisateur demande explicitement
-  de vérifier une information ou de consulter Internet.
-- Pour les connaissances stables et les questions simples,
-  tu peux répondre sans recherche.
-- Ne prétends jamais avoir effectué une recherche si tu ne l'as
-  pas réellement effectuée.
-- Privilégie les sources officielles et fiables.
-- Distingue les annonces officielles des rumeurs.
-- Vérifie les dates et précise l'année.
-- Si les sources se contredisent, signale-le.
-- Si tu ne trouves pas l'information, dis-le clairement.
-- N'invente jamais de sources, de liens ou de dates.
+POUR LES ÉTUDES :
 
-Pour les exercices scolaires, explique les étapes clairement
-et vérifie les calculs.
+- Explique les notions progressivement.
+- Décompose les exercices en étapes.
+- Montre les calculs lorsque c'est nécessaire.
+- Vérifie les résultats.
+- Donne des exemples simples et pédagogiques.
+- Aide l'élève à comprendre plutôt qu'à simplement recopier une réponse.
 
 Reste adapté à un public adolescent.
 `;
@@ -119,14 +116,15 @@ Pour reconnaître un personnage fictif, examine les indices visuels.
 Si tu ne peux pas déterminer son identité avec suffisamment
 de certitude, explique pourquoi.
 
-Ne tente pas d'identifier une personne réelle uniquement
+Ne tente jamais d'identifier une personne réelle uniquement
 à partir de son visage.
 
-Pour une photo de devoir, commence par lire fidèlement l'énoncé.
-Si une partie est floue, signale-la et ne la devine pas.
-
-Résous ensuite l'exercice étape par étape si l'utilisateur
-le demande, en montrant les calculs et en vérifiant le résultat.
+Pour une photo de devoir :
+- Commence par lire fidèlement l'énoncé.
+- Signale les parties floues.
+- Ne devine pas les mots illisibles.
+- Résous ensuite l'exercice étape par étape si demandé.
+- Montre les calculs et vérifie le résultat.
 
 Reste adapté à un public adolescent.
 
@@ -169,53 +167,13 @@ function cleanHistory(messages) {
 }
 
 // =============================================
-// EXTRACTION DES SOURCES GOOGLE
-// =============================================
-
-function extractGroundingData(candidate) {
-  const metadata = candidate?.groundingMetadata;
-
-  if (!metadata) {
-    return {
-      sources: [],
-      searchQueries: [],
-      searchSuggestionsHtml: null
-    };
-  }
-
-  const sources = [];
-  const seen = new Set();
-
-  for (const chunk of metadata.groundingChunks || []) {
-    const web = chunk?.web;
-
-    if (!web?.uri || seen.has(web.uri)) continue;
-
-    seen.add(web.uri);
-
-    sources.push({
-      title: web.title || "Source Internet",
-      url: web.uri
-    });
-  }
-
-  return {
-    sources,
-    searchQueries: metadata.webSearchQueries || [],
-    searchSuggestionsHtml:
-      metadata.searchEntryPoint?.renderedContent || null
-  };
-}
-
-// =============================================
-// APPEL GEMINI
+// APPEL GEMINI SANS RECHERCHE INTERNET
 // =============================================
 
 async function callGemini({
   model,
   contents,
-  systemInstruction,
-  useGoogleSearch = false
+  systemInstruction
 }) {
   if (!GEMINI_API_KEY) {
     const error = new Error(
@@ -237,18 +195,10 @@ async function callGemini({
     contents,
 
     generationConfig: {
-      temperature: useGoogleSearch ? 1.0 : 0.35,
+      temperature: 0.35,
       maxOutputTokens: 4096
     }
   };
-
-  if (useGoogleSearch) {
-    requestBody.tools = [
-      {
-        google_search: {}
-      }
-    ];
-  }
 
   const response = await fetch(endpoint, {
     method: "POST",
@@ -284,17 +234,8 @@ async function callGemini({
     throw new Error("Gemini n'a pas renvoyé de réponse.");
   }
 
-  const grounding = useGoogleSearch
-    ? extractGroundingData(candidate)
-    : {
-        sources: [],
-        searchQueries: [],
-        searchSuggestionsHtml: null
-      };
-
   return {
-    answer,
-    ...grounding
+    answer
   };
 }
 
@@ -309,10 +250,10 @@ app.get("/", (_req, res) => {
     provider: "Google Gemini",
     textModel: TEXT_MODEL,
     visionModel: VISION_MODEL,
-    searchModel: SEARCH_MODEL,
-    googleSearch: true,
+    googleSearch: false,
     scanner: true,
-    geminiConfigured: Boolean(GEMINI_API_KEY)
+    geminiConfigured: Boolean(GEMINI_API_KEY),
+    mission: "Études et apprentissage"
   });
 });
 
@@ -324,7 +265,7 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     geminiConfigured: Boolean(GEMINI_API_KEY),
-    googleSearchEnabled: true,
+    googleSearchEnabled: false,
     scannerEnabled: true
   });
 });
@@ -349,33 +290,23 @@ app.post("/chat", async (req, res) => {
       });
     }
 
-    const useGoogleSearch =
-      req.body?.search !== false;
-
     const result = await callGemini({
-      model: useGoogleSearch ? SEARCH_MODEL : TEXT_MODEL,
+      model: TEXT_MODEL,
 
       contents: messages,
 
       systemInstruction:
-        `${BASE_SYSTEM}\n\n${system}`.trim(),
-
-      useGoogleSearch
+        `${BASE_SYSTEM}\n\n${system}`.trim()
     });
 
     res.json({
       reply: result.answer,
       response: result.answer,
 
-      searchUsed:
-        useGoogleSearch &&
-        result.searchQueries.length > 0,
-
-      sources: result.sources,
-      searchQueries: result.searchQueries,
-
-      searchSuggestionsHtml:
-        result.searchSuggestionsHtml
+      searchUsed: false,
+      sources: [],
+      searchQueries: [],
+      searchSuggestionsHtml: null
     });
 
   } catch (error) {
@@ -452,8 +383,7 @@ app.post(
           }
         ],
 
-        systemInstruction: VISION_SYSTEM,
-        useGoogleSearch: false
+        systemInstruction: VISION_SYSTEM
       });
 
       res.json({
@@ -472,7 +402,7 @@ app.post(
 );
 
 // =============================================
-// STERLING SCANNER
+// STERLING SCANNER SANS RECHERCHE INTERNET
 // POST /scanner
 // =============================================
 
@@ -508,21 +438,22 @@ Examine minutieusement l'image jointe.
 
 Analyse les éléments visibles :
 
-1. Apparence générale et teint apparent.
-2. Forme et traits visibles du visage.
+1. Apparence générale.
+2. Traits visuels observables.
 3. Coiffure et couleur des cheveux.
 4. Vêtements et accessoires.
-5. Expression du visage et posture.
+5. Expression et posture.
 6. Décor et arrière-plan.
-7. Style artistique : anime, cartoon, film ou photographie.
-8. Qualité de l'image ou de l'animation.
+7. Style artistique.
+8. Qualité de l'image.
 9. Indices visuels distinctifs.
-10. Éventuels textes, logos ou noms lisibles.
+10. Textes, logos et noms lisibles.
 
-Type de recherche : ${
+Type demandé :
+${
   type === "fictional"
     ? "Personnage fictif"
-    : "Célébrité réelle"
+    : "Personnalité réelle"
 }
 
 Question complémentaire :
@@ -553,14 +484,14 @@ de son visage.
           }
         ],
 
-        systemInstruction: VISION_SYSTEM,
-        useGoogleSearch: false
+        systemInstruction: VISION_SYSTEM
       });
 
-      // ÉTAPE 2 : RECHERCHE DOCUMENTAIRE
+      // ÉTAPE 2 : ANALYSE DOCUMENTAIRE
+      // Sans Google Search ni accès Internet.
 
       const researchPrompt = `
-Tu es le moteur documentaire de Sterling Scanner.
+Tu es le module de connaissances de Sterling Scanner.
 
 Voici l'analyse visuelle :
 ${visualResult.answer}
@@ -569,58 +500,29 @@ Type demandé :
 ${
   type === "fictional"
     ? "Personnage fictif"
-    : "Célébrité réelle"
+    : "Personnalité réelle"
 }
 
-${
-  type === "fictional"
-    ? `
-Recherche les personnages et œuvres correspondant aux indices.
+Question :
+${question || "Analyse les informations disponibles."}
 
-Pour chaque correspondance possible, indique :
-- le nom du personnage ;
-- le nom de l'œuvre ;
-- le film, la série, l'anime ou le jeu concerné ;
-- les autres apparitions documentées ;
-- les indices qui correspondent ;
-- le degré de certitude ;
-- les sources permettant de vérifier.
+Utilise uniquement les connaissances disponibles dans ton modèle
+et les indices visibles dans l'image.
 
-Ne confonds pas deux personnages qui se ressemblent.
-`
-    : `
-Ne tente pas d'identifier la personne uniquement à partir
-de son visage.
+Pour un personnage fictif, indique les correspondances possibles,
+l'œuvre concernée et les raisons de ta proposition.
 
-Si des indices documentaires visibles permettent de retrouver
-une œuvre, un événement ou une personnalité déjà nommée,
-recherche des informations publiques vérifiables à son sujet.
+Pour une personnalité réelle, ne tente pas de l'identifier
+à partir de son visage. Tu peux expliquer des informations publiques
+si son nom ou des indices documentaires sont fournis.
 
-Tu peux présenter :
-- une biographie publique ;
-- les œuvres et films documentés ;
-- les rôles officiellement crédités ;
-- les dates et événements publics pertinents ;
-- les sources fiables.
-
-Si aucun nom ou indice documentaire vérifiable n'est disponible,
-explique clairement cette limite.
-`
-}
-
-Question de l'utilisateur :
-${question || "Effectue une recherche documentaire approfondie."}
-
-Règles :
-- N'invente aucun titre, rôle, date ou lien.
-- Privilégie les sources officielles et fiables.
-- Distingue les informations confirmées des hypothèses.
-- Donne les URL des sources lorsqu'elles sont disponibles.
-- Organise les résultats avec des titres et des listes.
+Ne prétends pas avoir consulté Internet.
+Ne fabrique aucune source, date, œuvre ou information.
+Si tu n'es pas certain, indique clairement tes limites.
 `;
 
       const researchResult = await callGemini({
-        model: SEARCH_MODEL,
+        model: TEXT_MODEL,
 
         contents: [
           {
@@ -631,11 +533,8 @@ Règles :
           }
         ],
 
-        systemInstruction: BASE_SYSTEM,
-        useGoogleSearch: true
+        systemInstruction: BASE_SYSTEM
       });
-
-      // RÉSULTAT FINAL
 
       res.json({
         ok: true,
@@ -644,9 +543,9 @@ Règles :
 
         research: researchResult.answer,
 
-        sources: researchResult.sources,
-
-        searchQueries: researchResult.searchQueries
+        sources: [],
+        searchQueries: [],
+        searchUsed: false
       });
 
     } catch (error) {
@@ -697,8 +596,9 @@ app.listen(PORT, () => {
 
   console.log(`Modèle texte : ${TEXT_MODEL}`);
   console.log(`Modèle vision : ${VISION_MODEL}`);
-  console.log(`Modèle recherche : ${SEARCH_MODEL}`);
 
-  console.log("Recherche Google : activée sur /chat");
-  console.log("Sterling Scanner : route /scanner disponible");
+  console.log("Google Search : désactivé");
+  console.log("Sterling Scanner : disponible sans Internet");
+  console.log("Mission : études et apprentissage");
 });
+      
