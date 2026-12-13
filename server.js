@@ -612,3 +612,4 @@ console.log("Google Search : désactivé");
 console.log("Sterling Scanner : disponible sans Internet");
 console.log("Mission : études et apprentissage");
 });
+C'est mon server.js
