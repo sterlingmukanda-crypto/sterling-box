@@ -9,6 +9,7 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
+const { PDFDocument } = require("pdfkit");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -25,6 +26,38 @@ const VISION_MODEL =
 
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
+
+// Limitation simple pour éviter les générations PDF répétées depuis une même IP.
+const pdfRequestsByIp = new Map();
+const PDF_RATE_WINDOW_MS = 10 * 60 * 1000;
+const PDF_RATE_MAX_REQUESTS = 5;
+
+function limitPdfRequests(req, res, next) {
+  const now = Date.now();
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+
+  for (const [storedIp, entry] of pdfRequestsByIp.entries()) {
+    if (entry.resetAt <= now) pdfRequestsByIp.delete(storedIp);
+  }
+
+  let entry = pdfRequestsByIp.get(ip);
+
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + PDF_RATE_WINDOW_MS };
+  }
+
+  if (entry.count >= PDF_RATE_MAX_REQUESTS) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader("Retry-After", String(retryAfterSeconds));
+    return res.status(429).json({
+      error: "Limite temporaire de génération PDF atteinte. Réessaie plus tard."
+    });
+  }
+
+  entry.count += 1;
+  pdfRequestsByIp.set(ip, entry);
+  return next();
+}
 
 // =============================================
 // CONFIGURATION DES IMAGES
@@ -190,7 +223,6 @@ async function callGemini({ model, contents, systemInstruction }) {
   };
 
   let response;
-
   try {
     response = await fetch(endpoint, {
       method: "POST",
@@ -213,14 +245,12 @@ async function callGemini({ model, contents, systemInstruction }) {
   if (!response.ok) {
     const message =
       data?.error?.message || `Erreur Gemini (${response.status})`;
-
     const error = new Error(message);
     error.status = response.status;
     throw error;
   }
 
   const candidate = data?.candidates?.[0];
-
   const answer = (candidate?.content?.parts || [])
     .map((part) => part.text || "")
     .join("")
@@ -230,11 +260,205 @@ async function callGemini({ model, contents, systemInstruction }) {
     const reason = candidate?.finishReason
       ? ` Raison : ${candidate.finishReason}.`
       : "";
-
     throw new Error(`Gemini n'a pas renvoyé de réponse.${reason}`);
   }
 
   return { answer };
+}
+
+// =============================================
+// OUTILS DE GENERATION PDF
+// =============================================
+
+function safePdfText(value) {
+  const replacements = {
+    "œ": "oe", "Œ": "OE", "æ": "ae", "Æ": "AE",
+    "’": "'", "‘": "'", "“": '"', "”": '"',
+    "–": "-", "—": "-", "−": "-", "…": "...",
+    "•": "-", "→": "->", "←": "<-", "€": "EUR",
+    "π": "pi", "θ": "theta", "Δ": "Delta", "≤": "<=",
+    "≥": ">=", "×": "x", "÷": "/", "√": "racine de",
+    "∞": "infini", "α": "alpha", "β": "beta", "γ": "gamma",
+    "≈": "environ", "≠": "différent de", "∑": "somme"
+  };
+
+  return String(value ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "    ")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")
+    .replace(/[\u0100-\uFFFF]/g, character => replacements[character] ?? "");
+}
+
+function stripInlineMarkdown(value) {
+  return safePdfText(value)
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1 ($2)")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/__(.*?)__/g, "$1")
+    .replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, "$1")
+    .replace(/~~(.*?)~~/g, "$1");
+}
+
+function addPdfBody(doc, content) {
+  const lines = safePdfText(content).split("\n");
+  let inCodeBlock = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+
+    if (/^\s*```/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      doc.moveDown(0.25);
+      continue;
+    }
+
+    if (!line.trim()) {
+      doc.moveDown(0.45);
+      continue;
+    }
+
+    if (/^\s*[-*_]{3,}\s*$/.test(line)) {
+      doc.moveDown(0.3);
+      doc.moveTo(doc.page.margins.left, doc.y)
+        .lineTo(doc.page.width - doc.page.margins.right, doc.y)
+        .strokeColor("#CBD5E1")
+        .lineWidth(0.7)
+        .stroke();
+      doc.moveDown(0.5);
+      continue;
+    }
+
+    if (inCodeBlock) {
+      doc.font("Courier")
+        .fontSize(8.5)
+        .fillColor("#273449")
+        .text(stripInlineMarkdown(line), {
+          lineGap: 2,
+          indent: 10
+        });
+      continue;
+    }
+
+    const heading = line.match(/^\s*(#{1,3})\s+(.+)$/);
+    if (heading) {
+      const level = heading[1].length;
+      const sizes = { 1: 17, 2: 14, 3: 11.5 };
+      doc.moveDown(level === 1 ? 0.8 : 0.5);
+      doc.font("Helvetica-Bold")
+        .fontSize(sizes[level])
+        .fillColor("#243B64")
+        .text(stripInlineMarkdown(heading[2]), { lineGap: 2 });
+      doc.moveDown(0.25);
+      continue;
+    }
+
+    const bullet = line.match(/^\s*[-*+]\s+(.+)$/);
+    if (bullet) {
+      doc.font("Helvetica")
+        .fontSize(10.5)
+        .fillColor("#202938")
+        .text(`- ${stripInlineMarkdown(bullet[1])}`, {
+          indent: 12,
+          hanging: 4,
+          lineGap: 3
+        });
+      continue;
+    }
+
+    const numbered = line.match(/^\s*(\d+[.)])\s+(.+)$/);
+    if (numbered) {
+      doc.font("Helvetica")
+        .fontSize(10.5)
+        .fillColor("#202938")
+        .text(`${numbered[1]} ${stripInlineMarkdown(numbered[2])}`, {
+          indent: 12,
+          hanging: 4,
+          lineGap: 3
+        });
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      doc.font("Helvetica-Oblique")
+        .fontSize(10)
+        .fillColor("#526174")
+        .text(stripInlineMarkdown(line.replace(/^\s*>\s?/, "")), {
+          indent: 18,
+          lineGap: 3
+        });
+      continue;
+    }
+
+    // Les tableaux Markdown restent lisibles sous forme de lignes séparées.
+    const paragraph = stripInlineMarkdown(line)
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .replace(/\s*\|\s*/g, "   |   ");
+
+    if (/^\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+$/.test(line)) {
+      continue;
+    }
+
+    doc.font("Helvetica")
+      .fontSize(10.5)
+      .fillColor("#202938")
+      .text(paragraph, {
+        align: "left",
+        lineGap: 4,
+        paragraphGap: 3
+      });
+  }
+}
+
+function createPdfBuffer({ title, content }) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 56, bottom: 56, left: 54, right: 54 },
+      info: {
+        Title: safePdfText(title),
+        Author: "Sterling Box IA",
+        Subject: "Document généré par Sterling Box IA"
+      }
+    });
+
+    const chunks = [];
+
+    doc.on("data", chunk => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+
+    doc.font("Helvetica-Bold")
+      .fontSize(21)
+      .fillColor("#243B64")
+      .text(safePdfText(title), { align: "center" });
+
+    doc.moveDown(0.4);
+    doc.font("Helvetica")
+      .fontSize(8.5)
+      .fillColor("#64748B")
+      .text(
+        `Document créé avec Sterling Box IA - ${new Date().toLocaleDateString("fr-FR")}`,
+        { align: "center" }
+      );
+
+    doc.moveDown(1.4);
+    addPdfBody(doc, content);
+    doc.end();
+  });
+}
+
+function makePdfFilename(title) {
+  const slug = safePdfText(title)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    .slice(0, 55);
+
+  return `sterling-box-${slug || "document"}.pdf`;
 }
 
 // =============================================
@@ -250,6 +474,7 @@ app.get("/", (_req, res) => {
     visionModel: VISION_MODEL,
     googleSearch: false,
     scanner: true,
+    pdfGeneration: true,
     geminiConfigured: Boolean(GEMINI_API_KEY),
     mission: "Études et apprentissage"
   });
@@ -264,7 +489,8 @@ app.get("/health", (_req, res) => {
     ok: true,
     geminiConfigured: Boolean(GEMINI_API_KEY),
     googleSearchEnabled: false,
-    scannerEnabled: true
+    scannerEnabled: true,
+    pdfGenerationEnabled: true
   });
 });
 
@@ -300,12 +526,98 @@ app.post("/chat", async (req, res) => {
       searchQueries: [],
       searchSuggestionsHtml: null
     });
-
   } catch (error) {
     console.error("Erreur /chat:", error);
 
     return res.status(error.status || 500).json({
       error: error.message || "Erreur serveur."
+    });
+  }
+});
+
+// =============================================
+// GENERATION DE DOCUMENTS PDF TELECHARGEABLES
+// POST /generate-pdf
+// Body : { title, prompt } OU { title, content }
+// =============================================
+
+app.post("/generate-pdf", limitPdfRequests, async (req, res) => {
+  try {
+    const titleInput =
+      typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const title = (titleInput || "Document Sterling Box IA").slice(0, 120);
+
+    const prompt =
+      typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    const suppliedContent =
+      typeof req.body?.content === "string" ? req.body.content.trim() : "";
+
+    if (!prompt && !suppliedContent) {
+      return res.status(400).json({
+        error: "Indique un prompt ou un contenu à convertir en PDF."
+      });
+    }
+
+    if (prompt.length > 8000) {
+      return res.status(413).json({
+        error: "La demande est trop longue. Limite : 8 000 caractères."
+      });
+    }
+
+    if (suppliedContent.length > 60000) {
+      return res.status(413).json({
+        error: "Le contenu est trop long pour un seul PDF. Limite : 60 000 caractères."
+      });
+    }
+
+    let documentContent = suppliedContent;
+
+    // Si content est fourni, il est exporté directement.
+    // Sinon, Gemini rédige le document à partir du prompt.
+    if (!documentContent) {
+      const generated = await callGemini({
+        model: TEXT_MODEL,
+        contents: [
+          {
+            role: "user",
+            parts: [{
+              text:
+                `Titre souhaité : ${title}\n\n` +
+                `Consigne de rédaction : ${prompt}\n\n` +
+                "Rédige le contenu complet du document demandé. " +
+                "Organise-le avec des titres Markdown (#, ##, ###), " +
+                "des paragraphes et des listes lorsque cela aide la lecture. " +
+                "N'ajoute pas de phrase d'introduction adressée à l'utilisateur. " +
+                "N'invente pas de sources ni de références. " +
+                "Réponds dans la langue de la demande."
+            }]
+          }
+        ],
+        systemInstruction:
+          `${BASE_SYSTEM}\n\nTu prépares des documents clairs, structurés et faciles à lire.`
+      });
+
+      documentContent = generated.answer;
+    }
+
+    const pdfBuffer = await createPdfBuffer({
+      title,
+      content: documentContent
+    });
+
+    const filename = makePdfFilename(title);
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Length", String(pdfBuffer.length));
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Cache-Control", "no-store");
+
+    return res.status(200).send(pdfBuffer);
+  } catch (error) {
+    console.error("Erreur /generate-pdf:", error);
+
+    return res.status(error.status || 500).json({
+      error: error.message || "Impossible de générer le PDF."
     });
   }
 });
@@ -375,7 +687,6 @@ app.post(
         reply: result.answer,
         response: result.answer
       });
-
     } catch (error) {
       console.error("Erreur /understand-image:", error);
 
@@ -410,7 +721,6 @@ app.post(
           : "";
 
       // ÉTAPE 1 : ANALYSE VISUELLE
-
       const visualPrompt = `
 Tu es le moteur d'analyse visuelle de Sterling Scanner.
 
@@ -462,7 +772,6 @@ Ne tente pas d'identifier une personne réelle uniquement à partir de son visag
 
       // ÉTAPE 2 : ANALYSE DOCUMENTAIRE
       // Sans Google Search ni accès Internet.
-
       const researchPrompt = `
 Tu es le module de connaissances de Sterling Scanner.
 
@@ -509,7 +818,6 @@ Si tu n'es pas certain, indique clairement tes limites.
         searchQueries: [],
         searchUsed: false
       });
-
     } catch (error) {
       console.error("Erreur /scanner:", error);
 
@@ -551,6 +859,8 @@ app.listen(PORT, () => {
   console.log(`Modèle texte : ${TEXT_MODEL}`);
   console.log(`Modèle vision : ${VISION_MODEL}`);
   console.log("Google Search : désactivé");
+  console.log("Génération PDF : disponible sur /generate-pdf");
   console.log("Sterling Scanner : disponible sans Internet");
   console.log("Mission : études et apprentissage");
 });
+      
