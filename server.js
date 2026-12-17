@@ -1,7 +1,7 @@
 // =============================================
 // STERLING BOX IA — GEMINI SANS GOOGLE SEARCH
 // + STERLING SCANNER SANS RECHERCHE INTERNET
-// Node.js 18+
+// Node.js 20+
 // =============================================
 
 require("dotenv").config();
@@ -15,11 +15,13 @@ const PORT = process.env.PORT || 3000;
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
+// Modèle utilisé pour les conversations et l'analyse documentaire.
 const TEXT_MODEL =
-process.env.GEMINI_TEXT_MODEL || "gemini-3.5-flash-lite";
+  process.env.GEMINI_TEXT_MODEL || "gemini-3.5-flash-lite";
 
+// Modèle utilisé pour comprendre les images.
 const VISION_MODEL =
-process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
+  process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
 
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
@@ -29,29 +31,22 @@ app.use(express.json({ limit: "15mb" }));
 // =============================================
 
 const upload = multer({
-storage: multer.memoryStorage(),
-limits: {
-fileSize: 10 * 1024 * 1024,
-files: 5
-},
-fileFilter: (_req, file, cb) => {
-const allowed = [
-"image/jpeg",
-"image/png",
-"image/webp"
-];
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 5
+  },
+  fileFilter: (_req, file, cb) => {
+    const allowed = ["image/jpeg", "image/png", "image/webp"];
 
-if (allowed.includes(file.mimetype)) {  
-  return cb(null, true);  
-}  
+    if (allowed.includes(file.mimetype)) {
+      return cb(null, true);
+    }
 
-cb(  
-  new Error(  
-    "Format image non accepté. Utilise JPG, PNG ou WebP."  
-  )  
-);
-
-}
+    return cb(
+      new Error("Format image non accepté. Utilise JPG, PNG ou WebP.")
+    );
+  }
 });
 
 // =============================================
@@ -137,112 +132,109 @@ ${BASE_SYSTEM}
 // =============================================
 
 function cleanHistory(messages) {
-if (!Array.isArray(messages)) return [];
+  if (!Array.isArray(messages)) return [];
 
-const cleaned = [];
+  const cleaned = [];
 
-for (const item of messages.slice(-30)) {
-if (!item || typeof item.content !== "string") continue;
+  for (const item of messages.slice(-30)) {
+    if (!item || typeof item.content !== "string") continue;
 
-const content = item.content.trim();  
-if (!content) continue;  
+    const content = item.content.trim();
+    if (!content) continue;
 
-const role =  
-  item.role === "assistant" || item.role === "model"  
-    ? "model"  
-    : "user";  
+    const role =
+      item.role === "assistant" || item.role === "model"
+        ? "model"
+        : "user";
 
-const previous = cleaned[cleaned.length - 1];  
+    const previous = cleaned[cleaned.length - 1];
 
-if (previous && previous.role === role) {  
-  previous.parts[0].text += "\n\n" + content;  
-} else {  
-  cleaned.push({  
-    role,  
-    parts: [{ text: content }]  
-  });  
-}
+    if (previous && previous.role === role) {
+      previous.parts[0].text += "\n\n" + content;
+    } else {
+      cleaned.push({
+        role,
+        parts: [{ text: content }]
+      });
+    }
+  }
 
-}
-
-return cleaned;
+  return cleaned;
 }
 
 // =============================================
 // APPEL GEMINI SANS RECHERCHE INTERNET
 // =============================================
 
-async function callGemini({
-model,
-contents,
-systemInstruction
-}) {
-if (!GEMINI_API_KEY) {
-const error = new Error(
-"Clé GEMINI_API_KEY manquante dans les variables d'environnement."
-);
+async function callGemini({ model, contents, systemInstruction }) {
+  if (!GEMINI_API_KEY) {
+    const error = new Error(
+      "Clé GEMINI_API_KEY manquante dans les variables d'environnement."
+    );
+    error.status = 503;
+    throw error;
+  }
 
-error.status = 503;  
-throw error;
+  const endpoint =
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
-}
+  const requestBody = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }]
+    },
+    contents,
+    generationConfig: {
+      temperature: 0.35,
+      maxOutputTokens: 4096
+    }
+  };
 
-const endpoint =
-https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent;
+  let response;
 
-const requestBody = {
-systemInstruction: {
-parts: [{ text: systemInstruction }]
-},
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+      },
+      body: JSON.stringify(requestBody)
+    });
+  } catch (networkError) {
+    const error = new Error(
+      `Impossible de joindre l'API Gemini : ${networkError.message}`
+    );
+    error.status = 502;
+    throw error;
+  }
 
-contents,  
+  const data = await response.json().catch(() => ({}));
 
-generationConfig: {  
-  temperature: 0.35,  
-  maxOutputTokens: 4096  
-}
+  if (!response.ok) {
+    const message =
+      data?.error?.message || `Erreur Gemini (${response.status})`;
 
-};
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
 
-const response = await fetch(endpoint, {
-method: "POST",
+  const candidate = data?.candidates?.[0];
 
-headers: {  
-  "Content-Type": "application/json",  
-  "x-goog-api-key": GEMINI_API_KEY  
-},  
+  const answer = (candidate?.content?.parts || [])
+    .map((part) => part.text || "")
+    .join("")
+    .trim();
 
-body: JSON.stringify(requestBody)
+  if (!answer) {
+    const reason = candidate?.finishReason
+      ? ` Raison : ${candidate.finishReason}.`
+      : "";
 
-});
+    throw new Error(`Gemini n'a pas renvoyé de réponse.${reason}`);
+  }
 
-const data = await response.json().catch(() => ({}));
-
-if (!response.ok) {
-const message =
-data?.error?.message ||
-Erreur Gemini (${response.status});
-
-const error = new Error(message);  
-error.status = response.status;  
-throw error;
-
-}
-
-const candidate = data?.candidates?.[0];
-
-const answer = (candidate?.content?.parts || [])
-.map(part => part.text || "")
-.join("")
-.trim();
-
-if (!answer) {
-throw new Error("Gemini n'a pas renvoyé de réponse.");
-}
-
-return {
-answer
-};
+  return { answer };
 }
 
 // =============================================
@@ -250,17 +242,17 @@ answer
 // =============================================
 
 app.get("/", (_req, res) => {
-res.json({
-name: "Sterling Box IA",
-status: "online",
-provider: "Google Gemini",
-textModel: TEXT_MODEL,
-visionModel: VISION_MODEL,
-googleSearch: false,
-scanner: true,
-geminiConfigured: Boolean(GEMINI_API_KEY),
-mission: "Études et apprentissage"
-});
+  res.json({
+    name: "Sterling Box IA",
+    status: "online",
+    provider: "Google Gemini",
+    textModel: TEXT_MODEL,
+    visionModel: VISION_MODEL,
+    googleSearch: false,
+    scanner: true,
+    geminiConfigured: Boolean(GEMINI_API_KEY),
+    mission: "Études et apprentissage"
+  });
 });
 
 // =============================================
@@ -268,12 +260,12 @@ mission: "Études et apprentissage"
 // =============================================
 
 app.get("/health", (_req, res) => {
-res.json({
-ok: true,
-geminiConfigured: Boolean(GEMINI_API_KEY),
-googleSearchEnabled: false,
-scannerEnabled: true
-});
+  res.json({
+    ok: true,
+    geminiConfigured: Boolean(GEMINI_API_KEY),
+    googleSearchEnabled: false,
+    scannerEnabled: true
+  });
 });
 
 // =============================================
@@ -282,47 +274,40 @@ scannerEnabled: true
 // =============================================
 
 app.post("/chat", async (req, res) => {
-try {
-const messages = cleanHistory(req.body?.messages);
+  try {
+    const messages = cleanHistory(req.body?.messages);
 
-const system =  
-  typeof req.body?.system === "string"  
-    ? req.body.system  
-    : "";  
+    const system =
+      typeof req.body?.system === "string" ? req.body.system : "";
 
-if (!messages.length) {  
-  return res.status(400).json({  
-    error: "Aucun message valide n'a été envoyé."  
-  });  
-}  
+    if (!messages.length) {
+      return res.status(400).json({
+        error: "Aucun message valide n'a été envoyé."
+      });
+    }
 
-const result = await callGemini({  
-  model: TEXT_MODEL,  
+    const result = await callGemini({
+      model: TEXT_MODEL,
+      contents: messages,
+      systemInstruction: `${BASE_SYSTEM}\n\n${system}`.trim()
+    });
 
-  contents: messages,  
+    return res.json({
+      reply: result.answer,
+      response: result.answer,
+      searchUsed: false,
+      sources: [],
+      searchQueries: [],
+      searchSuggestionsHtml: null
+    });
 
-  systemInstruction:  
-    `${BASE_SYSTEM}\n\n${system}`.trim()  
-});  
+  } catch (error) {
+    console.error("Erreur /chat:", error);
 
-res.json({  
-  reply: result.answer,  
-  response: result.answer,  
-
-  searchUsed: false,  
-  sources: [],  
-  searchQueries: [],  
-  searchSuggestionsHtml: null  
-});
-
-} catch (error) {
-console.error("Erreur /chat:", error);
-
-res.status(error.status || 500).json({  
-  error: error.message || "Erreur serveur."  
-});
-
-}
+    return res.status(error.status || 500).json({
+      error: error.message || "Erreur serveur."
+    });
+  }
 });
 
 // =============================================
@@ -331,82 +316,74 @@ res.status(error.status || 500).json({
 // =============================================
 
 app.post(
-"/understand-image",
+  "/understand-image",
+  upload.fields([
+    { name: "images", maxCount: 5 },
+    { name: "image", maxCount: 1 }
+  ]),
+  async (req, res) => {
+    try {
+      const files = [
+        ...(req.files?.images || []),
+        ...(req.files?.image || [])
+      ].slice(0, 5);
 
-upload.fields([
-{ name: "images", maxCount: 5 },
-{ name: "image", maxCount: 1 }
-]),
+      if (!files.length) {
+        return res.status(400).json({
+          error: "Aucune image n'a été jointe."
+        });
+      }
 
-async (req, res) => {
-try {
-const files = [
-...(req.files?.images || []),
-...(req.files?.image || [])
-].slice(0, 5);
+      const prompt =
+        typeof req.body?.prompt === "string" && req.body.prompt.trim()
+          ? req.body.prompt.trim()
+          : "Analyse les images jointes et explique ce qui est visible.";
 
-if (!files.length) {  
-    return res.status(400).json({  
-      error: "Aucune image n'a été jointe."  
-    });  
-  }  
+      const extraSystem =
+        typeof req.body?.system === "string" ? req.body.system : "";
 
-  const prompt =  
-    typeof req.body?.prompt === "string" &&  
-    req.body.prompt.trim()  
-      ? req.body.prompt.trim()  
-      : "Analyse les images jointes et explique ce qui est visible.";  
+      const parts = [
+        {
+          text:
+            `Demande et contexte de l'utilisateur :\n${prompt}\n\n` +
+            "Il peut y avoir plusieurs images. Examine chacune d'elles.\n\n" +
+            extraSystem
+        }
+      ];
 
-  const extraSystem =  
-    typeof req.body?.system === "string"  
-      ? req.body.system  
-      : "";  
+      for (const file of files) {
+        parts.push({
+          inlineData: {
+            mimeType: file.mimetype,
+            data: file.buffer.toString("base64")
+          }
+        });
+      }
 
-  const parts = [  
-    {  
-      text:  
-        `Demande et contexte de l'utilisateur :\n${prompt}\n\n` +  
-        `Il peut y avoir plusieurs images. Examine chacune d'elles.\n\n` +  
-        `${extraSystem}`  
-    }  
-  ];  
+      const result = await callGemini({
+        model: VISION_MODEL,
+        contents: [
+          {
+            role: "user",
+            parts
+          }
+        ],
+        systemInstruction: VISION_SYSTEM
+      });
 
-  for (const file of files) {  
-    parts.push({  
-      inlineData: {  
-        mimeType: file.mimetype,  
-        data: file.buffer.toString("base64")  
-      }  
-    });  
-  }  
+      return res.json({
+        reply: result.answer,
+        response: result.answer
+      });
 
-  const result = await callGemini({  
-    model: VISION_MODEL,  
+    } catch (error) {
+      console.error("Erreur /understand-image:", error);
 
-    contents: [  
-      {  
-        role: "user",  
-        parts  
-      }  
-    ],  
-
-    systemInstruction: VISION_SYSTEM  
-  });  
-
-  res.json({  
-    reply: result.answer,  
-    response: result.answer  
-  });  
-
-} catch (error) {  
-  console.error("Erreur /understand-image:", error);  
-
-  res.status(error.status || 500).json({  
-    error: error.message || "Erreur d'analyse d'image."  
-  });  
-}
-
-}
+      return res.status(error.status || 500).json({
+        error: error.message || "Erreur d'analyse d'image."
+      });
+    }
+  }
 );
 
 // =============================================
@@ -415,32 +392,26 @@ if (!files.length) {
 // =============================================
 
 app.post(
-"/scanner",
+  "/scanner",
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Aucune image n'a été envoyée."
+        });
+      }
 
-upload.single("image"),
+      const type = req.body?.type === "real" ? "real" : "fictional";
 
-async (req, res) => {
-try {
-if (!req.file) {
-return res.status(400).json({
-error: "Aucune image n'a été envoyée."
-});
-}
+      const question =
+        typeof req.body?.question === "string"
+          ? req.body.question.trim().slice(0, 2000)
+          : "";
 
-const type =  
-    req.body?.type === "real"  
-      ? "real"  
-      : "fictional";  
+      // ÉTAPE 1 : ANALYSE VISUELLE
 
-  const question =  
-    typeof req.body?.question === "string"  
-      ? req.body.question.trim().slice(0, 2000)  
-      : "";  
-
-  // ÉTAPE 1 : ANALYSE VISUELLE  
-
-  const visualPrompt = `
-
+      const visualPrompt = `
 Tu es le moteur d'analyse visuelle de Sterling Scanner.
 
 Examine minutieusement l'image jointe.
@@ -459,11 +430,7 @@ Analyse les éléments visibles :
 10. Textes, logos et noms lisibles.
 
 Type demandé :
-${
-type === "fictional"
-? "Personnage fictif"
-: "Personnalité réelle"
-}
+${type === "fictional" ? "Personnage fictif" : "Personnalité réelle"}
 
 Question complémentaire :
 ${question || "Aucune"}
@@ -471,47 +438,39 @@ ${question || "Aucune"}
 Décris les observations avec précision.
 Sépare les faits visibles des hypothèses.
 Ne présente pas une ressemblance comme une identification certaine.
-Ne tente pas d'identifier une personne réelle uniquement à partir
-de son visage.
+Ne tente pas d'identifier une personne réelle uniquement à partir de son visage.
 `;
 
-const visualResult = await callGemini({  
-    model: VISION_MODEL,  
+      const visualResult = await callGemini({
+        model: VISION_MODEL,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: visualPrompt },
+              {
+                inlineData: {
+                  mimeType: req.file.mimetype,
+                  data: req.file.buffer.toString("base64")
+                }
+              }
+            ]
+          }
+        ],
+        systemInstruction: VISION_SYSTEM
+      });
 
-    contents: [  
-      {  
-        role: "user",  
-        parts: [  
-          { text: visualPrompt },  
-          {  
-            inlineData: {  
-              mimeType: req.file.mimetype,  
-              data: req.file.buffer.toString("base64")  
-            }  
-          }  
-        ]  
-      }  
-    ],  
+      // ÉTAPE 2 : ANALYSE DOCUMENTAIRE
+      // Sans Google Search ni accès Internet.
 
-    systemInstruction: VISION_SYSTEM  
-  });  
-
-  // ÉTAPE 2 : ANALYSE DOCUMENTAIRE  
-  // Sans Google Search ni accès Internet.  
-
-  const researchPrompt = `
-
+      const researchPrompt = `
 Tu es le module de connaissances de Sterling Scanner.
 
 Voici l'analyse visuelle :
 ${visualResult.answer}
 
 Type demandé :
-${
-type === "fictional"
-? "Personnage fictif"
-: "Personnalité réelle"
-}
+${type === "fictional" ? "Personnage fictif" : "Personnalité réelle"}
 
 Question :
 ${question || "Analyse les informations disponibles."}
@@ -531,44 +490,34 @@ Ne fabrique aucune source, date, œuvre ou information.
 Si tu n'es pas certain, indique clairement tes limites.
 `;
 
-const researchResult = await callGemini({  
-    model: TEXT_MODEL,  
+      const researchResult = await callGemini({
+        model: TEXT_MODEL,
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: researchPrompt }]
+          }
+        ],
+        systemInstruction: BASE_SYSTEM
+      });
 
-    contents: [  
-      {  
-        role: "user",  
-        parts: [  
-          { text: researchPrompt }  
-        ]  
-      }  
-    ],  
+      return res.json({
+        ok: true,
+        analysis: visualResult.answer,
+        research: researchResult.answer,
+        sources: [],
+        searchQueries: [],
+        searchUsed: false
+      });
 
-    systemInstruction: BASE_SYSTEM  
-  });  
+    } catch (error) {
+      console.error("Erreur /scanner:", error);
 
-  res.json({  
-    ok: true,  
-
-    analysis: visualResult.answer,  
-
-    research: researchResult.answer,  
-
-    sources: [],  
-    searchQueries: [],  
-    searchUsed: false  
-  });  
-
-} catch (error) {  
-  console.error("Erreur /scanner:", error);  
-
-  res.status(error.status || 500).json({  
-    error:  
-      error.message ||  
-      "Erreur du Sterling Scanner."  
-  });  
-}
-
-}
+      return res.status(error.status || 500).json({
+        error: error.message || "Erreur du Sterling Scanner."
+      });
+    }
+  }
 );
 
 // =============================================
@@ -576,20 +525,20 @@ const researchResult = await callGemini({
 // =============================================
 
 app.use((error, _req, res, _next) => {
-if (
-error instanceof multer.MulterError ||
-error.message?.includes("Format image")
-) {
-return res.status(400).json({
-error: error.message
-});
-}
+  if (
+    error instanceof multer.MulterError ||
+    error.message?.includes("Format image")
+  ) {
+    return res.status(400).json({
+      error: error.message
+    });
+  }
 
-console.error("Erreur serveur:", error);
+  console.error("Erreur serveur:", error);
 
-res.status(500).json({
-error: "Une erreur serveur est survenue."
-});
+  return res.status(500).json({
+    error: "Une erreur serveur est survenue."
+  });
 });
 
 // =============================================
@@ -597,19 +546,11 @@ error: "Une erreur serveur est survenue."
 // =============================================
 
 app.listen(PORT, () => {
-console.log(
-Sterling Box IA démarré sur le port ${PORT}
-);
-
-console.log(
-Gemini configuré : ${Boolean(GEMINI_API_KEY)}
-);
-
-console.log(Modèle texte : ${TEXT_MODEL});
-console.log(Modèle vision : ${VISION_MODEL});
-
-console.log("Google Search : désactivé");
-console.log("Sterling Scanner : disponible sans Internet");
-console.log("Mission : études et apprentissage");
+  console.log(`Sterling Box IA démarré sur le port ${PORT}`);
+  console.log(`Gemini configuré : ${Boolean(GEMINI_API_KEY)}`);
+  console.log(`Modèle texte : ${TEXT_MODEL}`);
+  console.log(`Modèle vision : ${VISION_MODEL}`);
+  console.log("Google Search : désactivé");
+  console.log("Sterling Scanner : disponible sans Internet");
+  console.log("Mission : études et apprentissage");
 });
-C'est mon server.js
